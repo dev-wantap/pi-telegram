@@ -74,6 +74,14 @@ class FixtureClient implements TelegramClientPort {
     this.sendCount += 1;
     return { message_id: this.sendCount };
   }
+
+  async createForumTopic(): Promise<never> {
+    throw new Error("Unexpected createForumTopic call");
+  }
+
+  async getUpdates(): Promise<never> {
+    throw new Error("Unexpected getUpdates call");
+  }
 }
 
 class FixtureUi implements UserInterface {
@@ -119,6 +127,10 @@ function dependencies(client: FixtureClient): ExtensionDependencies {
     logoutConfiguration: logoutFixtureConfiguration,
     promptSecret: async () => "fixture-secret",
     createClient: () => client,
+    openReplyStore: () => {
+      throw new Error("Unexpected reply store");
+    },
+    sleep: async () => undefined,
   };
 }
 
@@ -159,7 +171,10 @@ export default function hostLifecycleExtension(api: ExtensionAPI): void {
         { text: "must fail" },
         new AbortController().signal,
         undefined,
-        { cwd: process.cwd() },
+        {
+          cwd: process.cwd(),
+          sessionManager: { getSessionId: () => "qa", getSessionName: () => undefined },
+        },
       );
       const toolRefused = toolResult.details?.sent === false;
       hostContext.ui?.notify(

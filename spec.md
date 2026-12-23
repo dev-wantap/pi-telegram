@@ -22,7 +22,7 @@
 초기 버전에서는 다음 기능을 제공하지 않는다.
 
 - 여러 Telegram 계정 및 수신자 프로필
-- Telegram 메시지 수신
+- 그룹·채널의 메시지 수신 (1:1 채팅 답장 수신은 지원, README의 Receiving replies 참고)
 - 그룹별 권한 관리
 - 파일, 사진, 음성 전송
 - OS Keychain 연동
@@ -234,6 +234,8 @@ Telegram Bot API는 HTTP 기반으로 제공된다. <citation refs="jTulYPjk8MO8
 | `getMe` | Bot Token 검증 및 Bot 정보 조회 |
 | `getChat` | Chat ID 검증 |
 | `sendMessage` | 실제 메시지 및 테스트 메시지 전송 |
+| `createForumTopic` | 세션별 토픽 생성 (봇의 토픽 모드가 켜진 경우) |
+| `getUpdates` | 1:1 채팅의 답장 수신 (롱폴링) |
 
 ### 네트워크 정책
 

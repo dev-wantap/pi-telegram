@@ -127,6 +127,10 @@ export async function collectLiveNetworkEvidence() {
       logoutConfiguration: async () => undefined,
       promptSecret: async () => undefined,
       createClient: () => new TelegramClient({ token: secret, baseUrl }),
+      openReplyStore: () => {
+        throw new Error("Unexpected reply store");
+      },
+      sleep: async () => undefined,
     };
     const signal = new AbortController().signal;
     const toolResult = await createTelegramTool(dependencies).execute(
@@ -134,7 +138,10 @@ export async function collectLiveNetworkEvidence() {
       { text: "tool" },
       signal,
       undefined,
-      { cwd: process.cwd() },
+      {
+        cwd: process.cwd(),
+        sessionManager: { getSessionId: () => "qa", getSessionName: () => undefined },
+      },
     );
     const ui = new EvidenceUi();
     await command(createTelegramCommands(dependencies), "telegram-test").handler("", {
@@ -165,7 +172,10 @@ export async function collectLiveNetworkEvidence() {
       { text: "tool" },
       signal,
       undefined,
-      { cwd: process.cwd() },
+      {
+        cwd: process.cwd(),
+        sessionManager: { getSessionId: () => "qa", getSessionName: () => undefined },
+      },
     );
     const missingConfigRefused =
       missingResult.details?.sent === false &&

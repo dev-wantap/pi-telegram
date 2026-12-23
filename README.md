@@ -14,9 +14,9 @@ The extension adds four chat commands and one tool:
 telegram_send
 ```
 
-It sends messages through the Telegram Bot API. It doesn't read Telegram
-messages, handle files, choose recipients for the model, or manage more than one
-Telegram target.
+It sends messages through the Telegram Bot API and delivers your replies to the
+agent session that sent the message. It doesn't handle files, choose recipients
+for the model, or manage more than one Telegram target.
 
 ## Requirements
 
@@ -71,7 +71,8 @@ the legacy `pi.extensions` entry. In both cases, the installed package uses
 `dist/index.js` after the project has been built.
 
 The implementation is split across `src/index.ts`, `src/config.ts`,
-`src/telegram-client.ts`, `src/secret-input.ts`, and `src/types.ts`.
+`src/telegram-client.ts`, `src/replies.ts`, `src/secret-input.ts`, and
+`src/types.ts`.
 
 ## Configuration
 
@@ -220,6 +221,35 @@ Use telegram_send with a short completion note after deployment.
 
 The extension doesn't send automatic task completion messages by itself.
 
+## Receiving replies
+
+A session starts listening after its first successful `telegram_send`. Text you
+send from Telegram arrives in the agent session as a user message that starts
+with `[Telegram]`. If the agent is working, the message steers the current turn;
+otherwise it starts a new one.
+
+* With topics enabled, each session sends into its own topic in the private chat,
+  named after the working directory and session. Anything you write in that topic
+  reaches that session. If you delete the topic, the next send creates a new one.
+* Outside a session's topic, replying to a specific message reaches the session
+  that sent it, and a plain message reaches the session that sent the latest
+  message before it.
+* If that session is closed, the text waits and is delivered when you resume the
+  session. Telegram keeps unread updates for at most 24 hours while no session is
+  listening.
+* Only text from the configured private chat is read. Group and channel targets
+  stay send only, because any member could otherwise steer the agent.
+* One-shot `print` and `json` sessions send but don't listen.
+
+To enable topics, open @BotFather, choose the bot, and turn on topics in private
+chats. Without topics, every session shares the one chat.
+
+Telegram allows one `getUpdates` consumer per bot. Sessions on the same machine
+share `replies-<hash>.sqlite` next to the config file: one session polls and
+files each reply for its session. The file holds message, topic, and session IDs
+and undelivered text, and has `0600` permissions. Don't use the same bot with a
+webhook or listen with it on another machine.
+
 ## Network policy
 
 The extension uses these Telegram Bot API methods:
@@ -227,12 +257,15 @@ The extension uses these Telegram Bot API methods:
 ```text
 getMe
 getChat
+createForumTopic
 sendMessage
+getUpdates
 ```
 
 Request policy:
 
-* Timeout is 15 seconds.
+* Timeout is 15 seconds. `getUpdates` long polls for 25 seconds on top of that.
+* A failed poll is reported once and retried every 10 seconds.
 * HTTP `429` follows Telegram `retry_after` and retries at most once.
 * HTTP `5xx` uses short exponential backoff and retries at most twice.
 * Other `4xx` responses aren't retried.
@@ -257,7 +290,7 @@ What it doesn't do:
 * It doesn't use the OS keychain.
 * It doesn't encrypt the local config file.
 * It doesn't manage multiple Telegram accounts or recipient profiles.
-* It doesn't receive Telegram messages.
+* It doesn't receive files, photos, voice messages, or anything from group chats.
 * It doesn't send files, photos, or voice messages.
 * It doesn't let the model choose arbitrary chat IDs.
 

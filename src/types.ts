@@ -17,8 +17,9 @@ export interface ToolUpdate<Details = unknown> {
   readonly details?: Details;
 }
 
-export interface ToolContext {
+export interface SessionContext {
   readonly cwd: string;
+  readonly sessionManager: { getSessionId(): string; getSessionName(): string | undefined };
   readonly mode?: "tui" | "rpc" | "app-server" | "json" | "print";
   readonly hasUI?: boolean;
   readonly ui?: UserInterface;
@@ -36,7 +37,7 @@ export interface ToolDefinition<Input, Details = unknown> {
     input: Input,
     signal: AbortSignal | undefined,
     onUpdate: unknown,
-    context: ToolContext,
+    context: SessionContext,
   ) => Promise<ToolResult<Details>>;
 }
 
@@ -89,9 +90,14 @@ export interface UserInterface {
   ) => Promise<T>;
 }
 
+export type SessionEventHandler = (event: unknown, context: SessionContext) => Promise<void>;
+
 export interface ExtensionAPI {
   registerCommand(name: string, definition: CommandDefinition): void;
-  registerTool<Input, Details = unknown>(definition: ToolDefinition<Input, Details>): void;
+  registerTool(definition: ToolDefinition<{ readonly text: string }, TelegramSendResult>): void;
+  on(event: "session_start", handler: SessionEventHandler): void;
+  on(event: "session_shutdown", handler: SessionEventHandler): void;
+  sendUserMessage(content: string, options?: { deliverAs?: "steer" | "followUp" }): void;
 }
 
 export type ExtensionFactory = (api: ExtensionAPI) => MaybePromise<void>;

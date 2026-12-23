@@ -175,6 +175,8 @@ function registrationEvidence() {
     registerTool: (definition) => {
       tools.push(definition.name);
     },
+    on: () => undefined,
+    sendUserMessage: () => undefined,
   };
   const dependencies = {
     environment: {},
@@ -184,6 +186,10 @@ function registrationEvidence() {
     logoutConfiguration: async () => undefined,
     promptSecret: async () => undefined,
     createClient: () => new TelegramClient({ token: SYNTHETIC_TOKEN }),
+    openReplyStore: () => {
+      throw new Error("Unexpected reply store");
+    },
+    sleep: async () => undefined,
   };
   createTelegramExtension(api, dependencies);
   const schema = createTelegramTool(dependencies).parameters;

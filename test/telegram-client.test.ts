@@ -1,12 +1,16 @@
 import { describe, expect, test } from "bun:test";
 import { z } from "zod";
-import { TelegramClient, TelegramClientError } from "../src/telegram-client";
+import {
+  TelegramClient,
+  TelegramClientError,
+  TelegramTopicMissingError,
+} from "../src/telegram-client";
 
-const requestBodySchema = z.record(z.string(), z.string());
+const requestBodySchema = z.record(z.string(), z.unknown());
 
 type FetchCall = {
   readonly url: string;
-  readonly body: Readonly<Record<string, string>>;
+  readonly body: Readonly<Record<string, unknown>>;
 };
 
 type ChatResult = {
@@ -85,6 +89,53 @@ describe("TelegramClient", () => {
       { chat_id: "-100001", text: "done" },
     ]);
     expect(calls.every(({ url }) => url.startsWith("https://telegram.test/bot"))).toBe(true);
+  });
+
+  test("long polls getUpdates beyond the ordinary request timeout", async () => {
+    const calls: FetchCall[] = [];
+    const timeouts: number[] = [];
+    const update = { update_id: 5, message: { ...message, reply_to_message: { message_id: 8 } } };
+    const client = new TelegramClient({
+      token: "secret",
+      fetch: createFetch([jsonResponse({ ok: true, result: [update] })], calls),
+      createTimeoutSignal: (milliseconds) => {
+        timeouts.push(milliseconds);
+        return new AbortController().signal;
+      },
+    });
+
+    expect(await client.getUpdates(5, 25)).toEqual([update]);
+    expect(calls[0]?.body).toEqual({ offset: 5, timeout: 25, allowed_updates: ["message"] });
+    expect(timeouts).toEqual([40_000]);
+  });
+
+  test("creates a topic, sends into it, and identifies a deleted topic", async () => {
+    const calls: FetchCall[] = [];
+    const client = new TelegramClient({
+      token: "secret",
+      fetch: createFetch(
+        [
+          jsonResponse({ ok: true, result: { message_thread_id: 77, name: "work" } }),
+          jsonResponse({ ok: true, result: message }),
+          jsonResponse(
+            { ok: false, error_code: 400, description: "Bad Request: message thread not found" },
+            400,
+          ),
+        ],
+        calls,
+      ),
+    });
+
+    expect(await client.createForumTopic("42", "work")).toEqual({ message_thread_id: 77 });
+    await client.sendMessage("42", "done", undefined, 77);
+    await expect(client.sendMessage("42", "done", undefined, 77)).rejects.toBeInstanceOf(
+      TelegramTopicMissingError,
+    );
+    expect(calls.map(({ body }) => body)).toEqual([
+      { chat_id: "42", name: "work" },
+      { chat_id: "42", text: "done", message_thread_id: 77 },
+      { chat_id: "42", text: "done", message_thread_id: 77 },
+    ]);
   });
 
   test("accepts 1 and 4096 Unicode code points", async () => {

@@ -1,14 +1,28 @@
+import { basename } from "node:path";
 import type { ExtensionAPI as SenpiExtensionAPI } from "@code-yeongyu/senpi";
 import type { ExtensionAPI as PiExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { Type } from "typebox";
-import { logoutConfiguration, resolveConfiguration, saveConfiguration } from "./config";
+import {
+  getConfigPath,
+  logoutConfiguration,
+  resolveConfiguration,
+  saveConfiguration,
+} from "./config";
+import { getReplyStorePath, listenForReplies, ReplyStore } from "./replies";
 import { promptSecretInput } from "./secret-input";
-import { TelegramClient, TelegramClientError } from "./telegram-client";
+import {
+  abortableSleep,
+  TelegramClient,
+  TelegramClientError,
+  TelegramTopicMissingError,
+  type TelegramUpdate,
+} from "./telegram-client";
 import type {
   CommandContext,
   CommandDefinition,
   ExtensionAPI,
   ResolvedConfiguration,
+  SessionContext,
   TelegramConfig,
   TelegramSendResult,
   ToolDefinition,
@@ -21,6 +35,7 @@ const NON_INTERACTIVE_GUIDANCE =
 interface BotInfo {
   readonly first_name: string;
   readonly username?: string | undefined;
+  readonly has_topics_enabled?: boolean | undefined;
 }
 
 interface ChatInfo {
@@ -37,7 +52,22 @@ interface MessageInfo {
 export interface TelegramClientPort {
   getMe(signal?: AbortSignal): Promise<BotInfo>;
   getChat(chatId: string, signal?: AbortSignal): Promise<ChatInfo>;
-  sendMessage(chatId: string, text: string, signal?: AbortSignal): Promise<MessageInfo>;
+  createForumTopic(
+    chatId: string,
+    name: string,
+    signal?: AbortSignal,
+  ): Promise<{ readonly message_thread_id: number }>;
+  sendMessage(
+    chatId: string,
+    text: string,
+    signal?: AbortSignal,
+    topicId?: number,
+  ): Promise<MessageInfo>;
+  getUpdates(
+    offset: number,
+    waitSeconds: number,
+    signal?: AbortSignal,
+  ): Promise<readonly TelegramUpdate[]>;
 }
 
 export interface ExtensionDependencies {
@@ -50,6 +80,8 @@ export interface ExtensionDependencies {
   readonly logoutConfiguration: () => Promise<void>;
   readonly promptSecret: (ui: NonNullable<CommandContext["ui"]>) => Promise<string | undefined>;
   readonly createClient: (token: string) => TelegramClientPort;
+  readonly openReplyStore: (configuration: ResolvedConfiguration) => ReplyStore;
+  readonly sleep: (milliseconds: number, signal: AbortSignal) => Promise<void>;
 }
 
 const productionDependencies: ExtensionDependencies = {
@@ -60,6 +92,9 @@ const productionDependencies: ExtensionDependencies = {
   logoutConfiguration: async () => logoutConfiguration(),
   promptSecret: promptSecretInput,
   createClient: (token) => new TelegramClient({ token }),
+  openReplyStore: (configuration) =>
+    new ReplyStore(getReplyStorePath(getConfigPath(), configuration)),
+  sleep: abortableSleep,
 };
 
 function errorMessage(error: unknown): string {
@@ -106,14 +141,156 @@ function chatLabel(chat: ChatInfo): string {
   return String(chat.id);
 }
 
+function topicName(context: SessionContext, now: Date): string {
+  const pad = (value: number) => String(value).padStart(2, "0");
+  const label =
+    context.sessionManager.getSessionName() ??
+    `${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
+  return [...`${basename(context.cwd)} · ${label}`].slice(0, 128).join("");
+}
+
+export interface ReplyBridge {
+  /** Resumes listening when this session has sent messages that may still be answered. */
+  start(context: SessionContext): Promise<void>;
+  /** Sends into this session's topic when the bot has topics, then listens for replies. */
+  send(
+    text: string,
+    configuration: ResolvedConfiguration,
+    context: SessionContext,
+    signal: AbortSignal | undefined,
+  ): Promise<MessageInfo>;
+  stop(): Promise<void>;
+}
+
+export function createReplyBridge(
+  dependencies: ExtensionDependencies,
+  deliver: (text: string) => void,
+): ReplyBridge {
+  let active:
+    | {
+        readonly configuration: ResolvedConfiguration;
+        readonly controller: AbortController;
+        readonly finished: Promise<void>;
+      }
+    | undefined;
+  let lastSend: Promise<unknown> = Promise.resolve();
+
+  const sameTarget = (left: ResolvedConfiguration, right: ResolvedConfiguration | undefined) =>
+    left.botToken === right?.botToken && left.chatId === right.chatId;
+
+  const canReceive = (configuration: ResolvedConfiguration, context: SessionContext) =>
+    // Anyone in a group could steer the agent, so only a private chat (positive ID) is read.
+    !configuration.chatId.startsWith("-") && context.mode !== "print" && context.mode !== "json";
+
+  const warn = (context: SessionContext, error: unknown) =>
+    context.ui?.notify(`Telegram replies: ${errorMessage(error)}`, "warning");
+
+  const listen = (configuration: ResolvedConfiguration, context: SessionContext) => {
+    if (active !== undefined && sameTarget(active.configuration, configuration)) return;
+    active?.controller.abort();
+    const controller = new AbortController();
+    const client = dependencies.createClient(configuration.botToken);
+    const finished = listenForReplies(
+      {
+        store: dependencies.openReplyStore(configuration),
+        sessionId: context.sessionManager.getSessionId(),
+        chatId: configuration.chatId,
+        getUpdates: (offset, waitSeconds, signal) => client.getUpdates(offset, waitSeconds, signal),
+        isCurrent: async () =>
+          sameTarget(
+            configuration,
+            await dependencies.resolveConfiguration(dependencies.environment),
+          ),
+        deliver,
+        onError: (error) => warn(context, error),
+        now: dependencies.now,
+        sleep: dependencies.sleep,
+      },
+      controller.signal,
+    )
+      .catch((error) => warn(context, error))
+      .finally(() => {
+        if (active?.controller === controller) active = undefined;
+      });
+    active = { configuration, controller, finished };
+  };
+
+  const sendFromSession: ReplyBridge["send"] = async (text, configuration, context, signal) => {
+    const { chatId } = configuration;
+    const client = dependencies.createClient(configuration.botToken);
+    if (!canReceive(configuration, context)) return client.sendMessage(chatId, text, signal);
+
+    const sessionId = context.sessionManager.getSessionId();
+    const store = dependencies.openReplyStore(configuration);
+    try {
+      const openTopic = async () => {
+        if ((await client.getMe(signal)).has_topics_enabled !== true) return undefined;
+        const name = topicName(context, dependencies.now());
+        const topic = await client.createForumTopic(chatId, name, signal);
+        store.recordTopic(topic.message_thread_id, sessionId);
+        return topic.message_thread_id;
+      };
+      const topicId = store.topicOf(sessionId) ?? (await openTopic());
+      let message: MessageInfo;
+      try {
+        message = await client.sendMessage(chatId, text, signal, topicId);
+      } catch (error) {
+        if (!(error instanceof TelegramTopicMissingError) || topicId === undefined) throw error;
+        store.forgetTopic(topicId);
+        message = await client.sendMessage(chatId, text, signal, await openTopic());
+      }
+      try {
+        store.recordSent(message.message_id, sessionId);
+        listen(configuration, context);
+      } catch (error) {
+        // The message is already out, so a tracking failure must not report the send as failed.
+        warn(context, error);
+      }
+      return message;
+    } finally {
+      store.close();
+    }
+  };
+
+  return {
+    start: async (context) => {
+      try {
+        const configuration = await dependencies.resolveConfiguration(dependencies.environment);
+        if (configuration === undefined || !canReceive(configuration, context)) return;
+        const store = dependencies.openReplyStore(configuration);
+        const resuming = store.hasSent(context.sessionManager.getSessionId());
+        store.close();
+        if (resuming) listen(configuration, context);
+      } catch (error) {
+        warn(context, error);
+      }
+    },
+    send: (...message) => {
+      // One at a time, so parallel tool calls share the session's topic and keep their order.
+      const sending = lastSend.then(() => sendFromSession(...message));
+      lastSend = sending.catch(() => undefined);
+      return sending;
+    },
+    stop: async () => {
+      const stopping = active;
+      stopping?.controller.abort();
+      await stopping?.finished;
+    },
+  };
+}
+
 export function createTelegramTool(
   dependencies: ExtensionDependencies,
+  send: ReplyBridge["send"] = (text, configuration, _context, signal) =>
+    dependencies
+      .createClient(configuration.botToken)
+      .sendMessage(configuration.chatId, text, signal),
 ): ToolDefinition<{ readonly text: string }, TelegramSendResult> {
   return {
     name: "telegram_send",
     label: "Send Telegram message",
     description:
-      "Send a Telegram message only when the user explicitly requests it or project instructions require a completion notification. The configured recipient cannot be overridden.",
+      "Send a Telegram message only when the user explicitly requests it, project instructions require a completion notification, or you are answering a user message that starts with [Telegram], which the user sent from Telegram. The configured recipient cannot be overridden.",
     parameters: Type.Object(
       {
         text: Type.String({
@@ -125,7 +302,7 @@ export function createTelegramTool(
       },
       { additionalProperties: false },
     ),
-    execute: async (_toolCallId, input, signal) => {
+    execute: async (_toolCallId, input, signal, _onUpdate, context) => {
       try {
         const configuration = await dependencies.resolveConfiguration(dependencies.environment);
         if (configuration === undefined) {
@@ -134,9 +311,7 @@ export function createTelegramTool(
             details: { sent: false, error: "Telegram is not configured." },
           };
         }
-        const message = await dependencies
-          .createClient(configuration.botToken)
-          .sendMessage(configuration.chatId, input.text, signal);
+        const message = await send(input.text, configuration, context, signal);
         return {
           content: [{ type: "text", text: "Telegram message sent." }],
           details: { sent: true, messageId: message.message_id },
@@ -269,16 +444,18 @@ export function createTelegramExtension(
   for (const [name, definition] of Object.entries(createTelegramCommands(dependencies))) {
     api.registerCommand(name, definition);
   }
-  api.registerTool(createTelegramTool(dependencies));
+  const replies = createReplyBridge(dependencies, (text) =>
+    api.sendUserMessage(`[Telegram] ${text}`, { deliverAs: "steer" }),
+  );
+  api.registerTool(createTelegramTool(dependencies, replies.send));
+  api.on("session_start", (_event, context) => replies.start(context));
+  api.on("session_shutdown", () => replies.stop());
 }
 
 function telegramExtension(api: PiExtensionAPI): void;
 function telegramExtension(api: SenpiExtensionAPI): void;
 function telegramExtension(api: PiExtensionAPI | SenpiExtensionAPI): void {
-  for (const [name, definition] of Object.entries(createTelegramCommands(productionDependencies))) {
-    api.registerCommand(name, definition);
-  }
-  api.registerTool(createTelegramTool(productionDependencies));
+  createTelegramExtension(api);
 }
 
 export default telegramExtension;

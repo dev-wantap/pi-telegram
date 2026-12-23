@@ -62,6 +62,12 @@ function createClient(
         text,
       };
     },
+    createForumTopic: async () => {
+      throw new Error("Unexpected createForumTopic call");
+    },
+    getUpdates: async () => {
+      throw new Error("Unexpected getUpdates call");
+    },
   };
 }
 
@@ -93,6 +99,10 @@ function createHarness(configuration?: TelegramConfig) {
       return "synthetic-secret-token";
     },
     createClient: () => createClient(sent),
+    openReplyStore: () => {
+      throw new Error("Unexpected reply store");
+    },
+    sleep: async () => undefined,
   };
   return {
     dependencies,
@@ -138,6 +148,8 @@ describe("extension registration", () => {
       registerTool: (definition) => {
         tools.push(definition.name);
       },
+      on: () => undefined,
+      sendUserMessage: () => undefined,
     };
 
     createTelegramExtension(api, harness.dependencies);
@@ -166,7 +178,10 @@ describe("extension registration", () => {
       },
     });
     const signal = new AbortController().signal;
-    const context = { cwd: "/tmp/project" };
+    const context = {
+      cwd: "/tmp/project",
+      sessionManager: { getSessionId: () => "session", getSessionName: () => undefined },
+    };
 
     const missingExecution = missing.execute(
       "call-1",

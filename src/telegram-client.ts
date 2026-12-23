@@ -22,12 +22,17 @@ export class TelegramClientError extends Error {
   override readonly name = "TelegramClientError";
 }
 
+export class TelegramTopicMissingError extends TelegramClientError {}
+
 const telegramUserSchema = z.object({
   id: z.number().int(),
   is_bot: z.boolean(),
   first_name: z.string(),
   username: z.string().optional(),
+  has_topics_enabled: z.boolean().optional(),
 });
+
+const telegramTopicSchema = z.object({ message_thread_id: z.number().int() });
 
 const telegramChatSchema = z.object({
   id: z.number().int(),
@@ -44,6 +49,18 @@ const telegramMessageSchema = z.object({
   text: z.string().optional(),
 });
 
+const telegramUpdateSchema = z.object({
+  update_id: z.number().int(),
+  message: telegramMessageSchema
+    .extend({
+      message_thread_id: z.number().int().optional(),
+      reply_to_message: z.object({ message_id: z.number().int() }).optional(),
+    })
+    .optional(),
+});
+
+export type TelegramUpdate = z.infer<typeof telegramUpdateSchema>;
+
 const telegramErrorSchema = z.object({
   ok: z.literal(false),
   error_code: z.number().int(),
@@ -55,21 +72,21 @@ const telegramErrorSchema = z.object({
     .optional(),
 });
 
-function defaultSleep(milliseconds: number, signal: AbortSignal): Promise<void> {
+export function abortableSleep(milliseconds: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) {
       reject(signal.reason);
       return;
     }
-    const timer = setTimeout(resolve, milliseconds);
-    signal.addEventListener(
-      "abort",
-      () => {
-        clearTimeout(timer);
-        reject(signal.reason);
-      },
-      { once: true },
-    );
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, milliseconds);
+    signal.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -102,7 +119,7 @@ export class TelegramClient {
     this.#token = token;
     this.#baseUrl = (options.baseUrl ?? "https://api.telegram.org").replace(/\/+$/u, "");
     this.#timeoutMs = options.timeoutMs ?? 15_000;
-    this.#sleep = options.sleep ?? defaultSleep;
+    this.#sleep = options.sleep ?? abortableSleep;
     this.#fetch = options.fetch;
     this.#createTimeoutSignal = options.createTimeoutSignal ?? AbortSignal.timeout;
   }
@@ -115,21 +132,50 @@ export class TelegramClient {
     return this.#request("getChat", { chat_id: chatId }, telegramChatSchema, signal);
   }
 
-  async sendMessage(chatId: string, text: string, signal?: AbortSignal) {
+  async createForumTopic(chatId: string, name: string, signal?: AbortSignal) {
+    return this.#request(
+      "createForumTopic",
+      { chat_id: chatId, name },
+      telegramTopicSchema,
+      signal,
+    );
+  }
+
+  async sendMessage(chatId: string, text: string, signal?: AbortSignal, topicId?: number) {
     const length = [...text].length;
     if (length < 1 || length > 4096) {
       throw new TelegramClientError("Telegram message must contain 1 to 4096 characters");
     }
-    return this.#request("sendMessage", { chat_id: chatId, text }, telegramMessageSchema, signal);
+    return this.#request(
+      "sendMessage",
+      {
+        chat_id: chatId,
+        text,
+        ...(topicId === undefined ? {} : { message_thread_id: topicId }),
+      },
+      telegramMessageSchema,
+      signal,
+    );
+  }
+
+  async getUpdates(offset: number, waitSeconds: number, signal?: AbortSignal) {
+    return this.#request(
+      "getUpdates",
+      { offset, timeout: waitSeconds, allowed_updates: ["message"] },
+      z.array(telegramUpdateSchema),
+      signal,
+      this.#timeoutMs + waitSeconds * 1000,
+    );
   }
 
   async #request<T>(
-    method: "getMe" | "getChat" | "sendMessage",
-    body: Readonly<Record<string, string>>,
+    method: "getMe" | "getChat" | "createForumTopic" | "sendMessage" | "getUpdates",
+    body: Readonly<Record<string, unknown>>,
     resultSchema: z.ZodType<T>,
     callerSignal?: AbortSignal,
+    timeoutMs = this.#timeoutMs,
   ): Promise<T> {
-    const timeoutSignal = this.#createTimeoutSignal(this.#timeoutMs);
+    const timeoutSignal = this.#createTimeoutSignal(timeoutMs);
     const signal =
       callerSignal === undefined ? timeoutSignal : AbortSignal.any([callerSignal, timeoutSignal]);
     const signals: RequestSignals = {
@@ -192,6 +238,9 @@ export class TelegramClient {
       }
 
       const description = parsed.data.ok ? "Unexpected HTTP status" : parsed.data.description;
+      if (description.includes("message thread not found")) {
+        throw new TelegramTopicMissingError("Telegram topic no longer exists");
+      }
       throw new TelegramClientError(
         `Telegram request failed: ${sanitizeDescription(description, this.#token)}`,
       );
