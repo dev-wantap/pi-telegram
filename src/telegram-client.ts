@@ -1,3 +1,4 @@
+import { basename } from "node:path";
 import ky from "ky";
 import { z } from "zod";
 
@@ -8,6 +9,9 @@ type RequestSignals = {
   readonly caller?: AbortSignal;
   readonly timeout: AbortSignal;
 };
+
+const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+const UPLOAD_TIMEOUT_MS = 120_000;
 
 export interface TelegramClientOptions {
   readonly token: string;
@@ -158,6 +162,33 @@ export class TelegramClient {
     );
   }
 
+  async sendDocument(
+    chatId: string,
+    path: string,
+    caption: string,
+    signal?: AbortSignal,
+    topicId?: number,
+  ) {
+    const length = [...caption].length;
+    if (length < 1 || length > 1024) {
+      throw new TelegramClientError("Text sent with a file must contain 1 to 1024 characters");
+    }
+    const file = Bun.file(path);
+    const info = await file.stat().catch(() => undefined);
+    if (info?.isFile() !== true) {
+      throw new TelegramClientError("File does not exist or is not a regular file");
+    }
+    if (info.size < 1 || info.size > MAX_UPLOAD_BYTES) {
+      throw new TelegramClientError("File must not be empty or larger than 50 MB");
+    }
+    const form = new FormData();
+    form.append("chat_id", chatId);
+    form.append("caption", caption);
+    if (topicId !== undefined) form.append("message_thread_id", String(topicId));
+    form.append("document", file, basename(path));
+    return this.#request("sendDocument", form, telegramMessageSchema, signal, UPLOAD_TIMEOUT_MS);
+  }
+
   async getUpdates(offset: number, waitSeconds: number, signal?: AbortSignal) {
     return this.#request(
       "getUpdates",
@@ -169,8 +200,14 @@ export class TelegramClient {
   }
 
   async #request<T>(
-    method: "getMe" | "getChat" | "createForumTopic" | "sendMessage" | "getUpdates",
-    body: Readonly<Record<string, unknown>>,
+    method:
+      | "getMe"
+      | "getChat"
+      | "createForumTopic"
+      | "sendMessage"
+      | "sendDocument"
+      | "getUpdates",
+    body: Readonly<Record<string, unknown>> | FormData,
     resultSchema: z.ZodType<T>,
     callerSignal?: AbortSignal,
     timeoutMs = this.#timeoutMs,
@@ -192,7 +229,7 @@ export class TelegramClient {
       let response: Response;
       try {
         response = await ky.post(url, {
-          json: body,
+          ...(body instanceof FormData ? { body } : { json: body }),
           retry: 0,
           timeout: false,
           throwHttpErrors: false,

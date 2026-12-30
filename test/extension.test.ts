@@ -38,9 +38,9 @@ class FakeUi implements UserInterface {
   }
 }
 
-function createClient(
-  sent: Array<{ readonly chatId: string; readonly text: string }>,
-): TelegramClientPort {
+type Sent = { readonly chatId: string; readonly text: string; readonly file?: string };
+
+function createClient(sent: Sent[]): TelegramClientPort {
   return {
     getMe: async () => ({
       id: 7,
@@ -62,6 +62,10 @@ function createClient(
         text,
       };
     },
+    sendDocument: async (chatId, file, text) => {
+      sent.push({ chatId, text, file });
+      return { message_id: 10 };
+    },
     createForumTopic: async () => {
       throw new Error("Unexpected createForumTopic call");
     },
@@ -72,7 +76,7 @@ function createClient(
 }
 
 function createHarness(configuration?: TelegramConfig) {
-  const sent: Array<{ readonly chatId: string; readonly text: string }> = [];
+  const sent: Sent[] = [];
   const saved: TelegramConfig[] = [];
   let logoutCount = 0;
   let promptCount = 0;
@@ -212,6 +216,29 @@ describe("extension registration", () => {
       details: { sent: false, error: "Telegram operation failed" },
     });
     expect(readyHarness.sent).toEqual([{ chatId: "-100001", text: "done" }]);
+  });
+
+  test("tool attaches a file resolved against the working directory", async () => {
+    const harness = createHarness(configured());
+    const tool = createTelegramTool(harness.dependencies);
+    const context = {
+      cwd: "/tmp/project",
+      sessionManager: { getSessionId: () => "session", getSessionName: () => undefined },
+    };
+    for (const file of ["out/a.pdf", "/data/b.pdf"]) {
+      const result = await tool.execute(
+        "call",
+        { text: "done", file },
+        undefined,
+        undefined,
+        context,
+      );
+      expect(result.details).toEqual({ sent: true, messageId: 10 });
+    }
+    expect(harness.sent).toEqual([
+      { chatId: "-100001", text: "done", file: "/tmp/project/out/a.pdf" },
+      { chatId: "-100001", text: "done", file: "/data/b.pdf" },
+    ]);
   });
 
   test("non-TUI login gives guidance without prompting", async () => {

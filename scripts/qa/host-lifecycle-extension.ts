@@ -75,6 +75,10 @@ class FixtureClient implements TelegramClientPort {
     return { message_id: this.sendCount };
   }
 
+  async sendDocument(): Promise<never> {
+    throw new Error("Unexpected sendDocument call");
+  }
+
   async createForumTopic(): Promise<never> {
     throw new Error("Unexpected createForumTopic call");
   }

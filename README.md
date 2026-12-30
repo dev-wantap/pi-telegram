@@ -14,9 +14,9 @@ The extension adds four chat commands and one tool:
 telegram_send
 ```
 
-It sends messages through the Telegram Bot API and delivers your replies to the
-agent session that sent the message. It doesn't handle files, choose recipients
-for the model, or manage more than one Telegram target.
+It sends messages and local files through the Telegram Bot API and delivers your
+text replies to the agent session that sent them. It doesn't receive files,
+choose recipients for the model, or manage more than one Telegram target.
 
 ## Requirements
 
@@ -182,13 +182,19 @@ Input schema:
 
 ```json
 {
-  "text": "Task completed."
+  "text": "Task completed.",
+  "file": "reports/summary.pdf"
 }
 ```
 
 `text` must be 1 to 4096 Unicode code points after Telegram entity parsing.
 This extension sends no entities, so the client and TypeBox schema enforce the
 same plain-text limit. The bot token and chat ID are never tool arguments.
+
+`file` is optional and attaches one local file as a Telegram document, with
+`text` as its caption. Relative paths start at the session's working directory.
+The file must be a regular, non-empty file of at most 50 MB, and `text` is then
+limited to 1024 code points.
 
 Success result:
 
@@ -207,7 +213,9 @@ response bodies.
 
 The tool is for explicit sends only. The agent should call `telegram_send` only
 when you ask for a Telegram message or when project instructions require a
-completion notification.
+completion notification. It should attach a file only when you asked for that
+file. A file goes to the configured chat, so every member of a group or channel
+target can open it.
 
 Good examples:
 
@@ -259,12 +267,14 @@ getMe
 getChat
 createForumTopic
 sendMessage
+sendDocument
 getUpdates
 ```
 
 Request policy:
 
-* Timeout is 15 seconds. `getUpdates` long polls for 25 seconds on top of that.
+* Timeout is 15 seconds. `getUpdates` long polls for 25 seconds on top of that,
+  and `sendDocument` has 120 seconds for the upload.
 * A failed poll is reported once and retried every 10 seconds.
 * HTTP `429` follows Telegram `retry_after` and retries at most once.
 * HTTP `5xx` uses short exponential backoff and retries at most twice.
@@ -386,7 +396,8 @@ the bot with the needed posting rights.
 ### `telegram_send` rejects the message length
 
 Telegram messages are limited to 4096 Unicode code points after entity parsing.
-This extension sends plain text without entities. Send a shorter summary.
+This extension sends plain text without entities. Send a shorter summary. Text
+sent with a file is a caption, which Telegram limits to 1024.
 
 ### Logout didn't stop sends
 

@@ -1,4 +1,4 @@
-import type { TObject, TString } from "typebox";
+import type { TObject, TOptional, TString } from "typebox";
 
 export type MaybePromise<T> = T | Promise<T>;
 
@@ -25,7 +25,12 @@ export interface SessionContext {
   readonly ui?: UserInterface;
 }
 
-export type TelegramToolSchema = TObject<{ text: TString }>;
+export type TelegramToolSchema = TObject<{ text: TString; file: TOptional<TString> }>;
+
+export interface TelegramSendInput {
+  readonly text: string;
+  readonly file?: string;
+}
 
 export interface ToolDefinition<Input, Details = unknown> {
   readonly name: string;
@@ -94,7 +99,7 @@ export type SessionEventHandler = (event: unknown, context: SessionContext) => P
 
 export interface ExtensionAPI {
   registerCommand(name: string, definition: CommandDefinition): void;
-  registerTool(definition: ToolDefinition<{ readonly text: string }, TelegramSendResult>): void;
+  registerTool(definition: ToolDefinition<TelegramSendInput, TelegramSendResult>): void;
   on(event: "session_start", handler: SessionEventHandler): void;
   on(event: "session_shutdown", handler: SessionEventHandler): void;
   sendUserMessage(content: string, options?: { deliverAs?: "steer" | "followUp" }): void;

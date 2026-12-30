@@ -1,4 +1,4 @@
-import { basename } from "node:path";
+import { basename, resolve } from "node:path";
 import type { ExtensionAPI as SenpiExtensionAPI } from "@code-yeongyu/senpi";
 import type { ExtensionAPI as PiExtensionAPI } from "@mariozechner/pi-coding-agent";
 import { Type } from "typebox";
@@ -24,6 +24,7 @@ import type {
   ResolvedConfiguration,
   SessionContext,
   TelegramConfig,
+  TelegramSendInput,
   TelegramSendResult,
   ToolDefinition,
 } from "./types";
@@ -60,6 +61,13 @@ export interface TelegramClientPort {
   sendMessage(
     chatId: string,
     text: string,
+    signal?: AbortSignal,
+    topicId?: number,
+  ): Promise<MessageInfo>;
+  sendDocument(
+    chatId: string,
+    path: string,
+    caption: string,
     signal?: AbortSignal,
     topicId?: number,
   ): Promise<MessageInfo>;
@@ -149,12 +157,24 @@ function topicName(context: SessionContext, now: Date): string {
   return [...`${basename(context.cwd)} · ${label}`].slice(0, 128).join("");
 }
 
+function post(
+  client: TelegramClientPort,
+  chatId: string,
+  { text, file }: TelegramSendInput,
+  signal: AbortSignal | undefined,
+  topicId?: number,
+): Promise<MessageInfo> {
+  return file === undefined
+    ? client.sendMessage(chatId, text, signal, topicId)
+    : client.sendDocument(chatId, file, text, signal, topicId);
+}
+
 export interface ReplyBridge {
   /** Resumes listening when this session has sent messages that may still be answered. */
   start(context: SessionContext): Promise<void>;
   /** Sends into this session's topic when the bot has topics, then listens for replies. */
   send(
-    text: string,
+    input: TelegramSendInput,
     configuration: ResolvedConfiguration,
     context: SessionContext,
     signal: AbortSignal | undefined,
@@ -215,10 +235,10 @@ export function createReplyBridge(
     active = { configuration, controller, finished };
   };
 
-  const sendFromSession: ReplyBridge["send"] = async (text, configuration, context, signal) => {
+  const sendFromSession: ReplyBridge["send"] = async (input, configuration, context, signal) => {
     const { chatId } = configuration;
     const client = dependencies.createClient(configuration.botToken);
-    if (!canReceive(configuration, context)) return client.sendMessage(chatId, text, signal);
+    if (!canReceive(configuration, context)) return post(client, chatId, input, signal);
 
     const sessionId = context.sessionManager.getSessionId();
     const store = dependencies.openReplyStore(configuration);
@@ -233,11 +253,11 @@ export function createReplyBridge(
       const topicId = store.topicOf(sessionId) ?? (await openTopic());
       let message: MessageInfo;
       try {
-        message = await client.sendMessage(chatId, text, signal, topicId);
+        message = await post(client, chatId, input, signal, topicId);
       } catch (error) {
         if (!(error instanceof TelegramTopicMissingError) || topicId === undefined) throw error;
         store.forgetTopic(topicId);
-        message = await client.sendMessage(chatId, text, signal, await openTopic());
+        message = await post(client, chatId, input, signal, await openTopic());
       }
       try {
         store.recordSent(message.message_id, sessionId);
@@ -281,24 +301,29 @@ export function createReplyBridge(
 
 export function createTelegramTool(
   dependencies: ExtensionDependencies,
-  send: ReplyBridge["send"] = (text, configuration, _context, signal) =>
-    dependencies
-      .createClient(configuration.botToken)
-      .sendMessage(configuration.chatId, text, signal),
-): ToolDefinition<{ readonly text: string }, TelegramSendResult> {
+  send: ReplyBridge["send"] = (input, configuration, _context, signal) =>
+    post(dependencies.createClient(configuration.botToken), configuration.chatId, input, signal),
+): ToolDefinition<TelegramSendInput, TelegramSendResult> {
   return {
     name: "telegram_send",
     label: "Send Telegram message",
     description:
-      "Send a Telegram message only when the user explicitly requests it, project instructions require a completion notification, or you are answering a user message that starts with [Telegram], which the user sent from Telegram. The configured recipient cannot be overridden.",
+      "Send a Telegram message only when the user explicitly requests it, project instructions require a completion notification, or you are answering a user message that starts with [Telegram], which the user sent from Telegram. Attach a file only when the user asked for that file. The configured recipient cannot be overridden.",
     parameters: Type.Object(
       {
         text: Type.String({
           description:
-            "Message text, 1 to 4096 Unicode code points after entity parsing; this extension sends no entities.",
+            "Message text, 1 to 4096 Unicode code points after entity parsing; this extension sends no entities. With a file, at most 1024.",
           minLength: 1,
           maxLength: 4096,
         }),
+        file: Type.Optional(
+          Type.String({
+            description:
+              "Path of one local file to attach, up to 50 MB. Relative paths start at the working directory.",
+            minLength: 1,
+          }),
+        ),
       },
       { additionalProperties: false },
     ),
@@ -311,7 +336,8 @@ export function createTelegramTool(
             details: { sent: false, error: "Telegram is not configured." },
           };
         }
-        const message = await send(input.text, configuration, context, signal);
+        const file = input.file === undefined ? {} : { file: resolve(context.cwd, input.file) };
+        const message = await send({ text: input.text, ...file }, configuration, context, signal);
         return {
           content: [{ type: "text", text: "Telegram message sent." }],
           details: { sent: true, messageId: message.message_id },

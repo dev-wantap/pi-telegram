@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { z } from "zod";
 import {
   TelegramClient,
@@ -162,6 +165,69 @@ describe("TelegramClient", () => {
 
     await expect(client.sendMessage("1", text)).rejects.toBeInstanceOf(TelegramClientError);
     expect(calls).toHaveLength(0);
+  });
+
+  test("uploads a file with its name, caption, and topic", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "pi-telegram-upload-"));
+    try {
+      const path = join(directory, "보고서.pdf");
+      await writeFile(path, "%PDF-test");
+      const forms: FormData[] = [];
+      const timeouts: number[] = [];
+      const client = new TelegramClient({
+        token: "secret",
+        fetch: async (input, init) => {
+          const request = input instanceof Request ? input : new Request(input, init);
+          expect(request.url).toEndWith("/sendDocument");
+          forms.push(await request.formData());
+          return forms.length === 1
+            ? jsonResponse({ ok: false, error_code: 500, description: "Unavailable" }, 500)
+            : jsonResponse({ ok: true, result: message });
+        },
+        sleep: async () => undefined,
+        createTimeoutSignal: (milliseconds) => {
+          timeouts.push(milliseconds);
+          return new AbortController().signal;
+        },
+      });
+
+      expect(await client.sendDocument("42", path, "여기요", undefined, 77)).toEqual(message);
+      expect(forms).toHaveLength(2);
+      for (const form of forms) {
+        expect(form.get("chat_id")).toBe("42");
+        expect(form.get("caption")).toBe("여기요");
+        expect(form.get("message_thread_id")).toBe("77");
+        const document = form.get("document");
+        if (!(document instanceof File)) throw new Error("Missing document");
+        expect(document.name).toBe("보고서.pdf");
+        expect(await document.text()).toBe("%PDF-test");
+      }
+      expect(timeouts).toEqual([120_000]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects unusable files and captions before any request", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "pi-telegram-upload-"));
+    try {
+      const calls: FetchCall[] = [];
+      const client = new TelegramClient({ token: "secret", fetch: createFetch([], calls) });
+      const [good, empty, large] = ["good", "empty", "large"].map((name) => join(directory, name));
+      if (good === undefined || empty === undefined || large === undefined) throw new Error();
+      await Promise.all([writeFile(good, "x"), writeFile(empty, ""), writeFile(large, "")]);
+      await truncate(large, 50 * 1024 * 1024 + 1);
+
+      await expect(client.sendDocument("1", join(directory, "none"), "a")).rejects.toThrow("exist");
+      await expect(client.sendDocument("1", directory, "a")).rejects.toThrow("regular file");
+      await expect(client.sendDocument("1", empty, "a")).rejects.toThrow("empty");
+      await expect(client.sendDocument("1", large, "a")).rejects.toThrow("50 MB");
+      await expect(client.sendDocument("1", good, "")).rejects.toThrow("1024");
+      await expect(client.sendDocument("1", good, "x".repeat(1025))).rejects.toThrow("1024");
+      expect(calls).toHaveLength(0);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
   });
 
   test("retries 429 once using retry_after", async () => {

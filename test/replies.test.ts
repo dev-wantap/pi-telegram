@@ -13,6 +13,7 @@ import type {
   ResolvedConfiguration,
   SessionContext,
   SessionEventHandler,
+  TelegramSendInput,
   TelegramSendResult,
   ToolDefinition,
 } from "../src/types";
@@ -68,6 +69,14 @@ class FakeTelegram {
     return { message_id: this.#lastMessageId };
   };
 
+  sendDocument = (
+    chatId: string,
+    _path: string,
+    caption: string,
+    signal?: AbortSignal,
+    topicId?: number,
+  ) => this.sendMessage(chatId, caption, signal, topicId);
+
   getUpdates = (offset: number, _waitSeconds: number, signal?: AbortSignal) =>
     new Promise<readonly TelegramUpdate[]>((resolve, reject) => {
       signal?.addEventListener("abort", () => reject(new TelegramClientError("cancelled")));
@@ -120,7 +129,7 @@ function createSession(
   const sleeps = new Queue<{ readonly milliseconds: number; readonly wake: () => void }>();
   const notifications: string[] = [];
   const handlers = new Map<string, SessionEventHandler>();
-  let tool: ToolDefinition<{ readonly text: string }, TelegramSendResult> | undefined;
+  let tool: ToolDefinition<TelegramSendInput, TelegramSendResult> | undefined;
   const dependencies: ExtensionDependencies = {
     environment: {},
     now: () => new Date("2026-08-04T00:00:00.000Z"),
@@ -133,6 +142,7 @@ function createSession(
       createForumTopic: telegram.createForumTopic,
       getChat: async () => ({ id: 42 }),
       sendMessage: telegram.sendMessage,
+      sendDocument: telegram.sendDocument,
       getUpdates: telegram.getUpdates,
     }),
     openReplyStore: () => new ReplyStore(path),
@@ -178,8 +188,9 @@ function createSession(
     logout: () => {
       configuration = undefined;
     },
-    send: async () => {
-      const result = await tool?.execute("call", { text: "done" }, undefined, undefined, context);
+    send: async (attachment: { readonly file?: string } = {}) => {
+      const input = { text: "done", ...attachment };
+      const result = await tool?.execute("call", input, undefined, undefined, context);
       expect(result?.details.sent).toBe(true);
       return result?.details.messageId ?? 0;
     },
@@ -275,6 +286,18 @@ describe("Telegram replies", () => {
     expect(await second.received.next()).toBe("[Telegram] plain in b");
     await first.shutdown();
     await second.shutdown();
+  });
+
+  test("a reply to a sent file reaches the session through its topic", async () => {
+    const telegram = new FakeTelegram(true);
+    const session = createSession(telegram, "a");
+    const sent = await session.send({ file: "report.pdf" });
+    const [topic = 0] = telegram.topics.keys();
+    expect(telegram.sentTopics).toEqual([topic]);
+    (await telegram.polls.next()).answer([reply(1, sent + 1, "got it", { to: sent })]);
+    expect(await session.received.next()).toBe("[Telegram] got it");
+    await telegram.polls.next();
+    await session.shutdown();
   });
 
   test("a deleted topic is replaced on the next send", async () => {
